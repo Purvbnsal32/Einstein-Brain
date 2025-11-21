@@ -1,0 +1,207 @@
+﻿LPG GAS DECTECT SYSTEM IN ONLINE MODE
+
+
+#include <Servo.h>
+#include <SoftwareSerial.h>
+
+
+// Pins
+const int MQ_SENSOR_PIN = A0;
+const uint8_t BUZZER_PIN = 11;
+const uint8_t LED_PIN    = 10;
+const uint8_t RELAY_PIN  = 2;
+const uint8_t SERVO_PIN  = 3;
+
+
+// SoftwareSerial for HC-05/HC-06 (Arduino RX, TX)
+SoftwareSerial BT(7, 8); // BT RX <- Arduino pin 7, BT TX -> Arduino pin 8
+
+
+Servo myservo;
+
+
+// Tuning
+const int GAS_THRESHOLD = 400;   // tune for your sensor/environment
+const int GAS_HYSTERESIS = 20;   // hysteresis to avoid toggling
+
+
+// Servo positions (adjust to suit your valve/regulator)
+const uint8_t SERVO_CLOSED_POS = 0;   // position to close valve (shutdown)
+const uint8_t SERVO_OPEN_POS   = 35;  // position to open valve / alarm position
+
+
+// EMA smoothing
+const float ALPHA = 0.12; // smaller = smoother
+float sensor_ema = 0.0;
+
+
+// Buzzer pattern (non-blocking)
+const unsigned long BUZZ_ON_MS  = 110;
+const unsigned long BUZZ_OFF_MS = 110;
+unsigned long lastBuzzerToggle = 0;
+bool buzzerOn = false;
+
+
+// Notification interval (resend alarm over BT every X ms)
+const unsigned long BT_NOTIFY_INTERVAL = 5000;
+unsigned long lastNotify = 0;
+
+
+// Serial log interval
+const unsigned long SERIAL_INTERVAL_MS = 1000;
+unsigned long lastSerial = 0;
+
+
+// State
+bool alarmActive = false;
+
+
+void setup() {
+  Serial.begin(9600);
+  BT.begin(9600); // default HC-05 speed, change if needed
+
+
+  pinMode(MQ_SENSOR_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(RELAY_PIN, OUTPUT);
+
+
+  myservo.attach(SERVO_PIN);
+
+
+  // initial outputs
+  myservo.write(SERVO_OPEN_POS);
+  digitalWrite(LED_PIN, LOW);
+  noTone(BUZZER_PIN);
+  digitalWrite(RELAY_PIN, HIGH); // adjust logic to your relay (HIGH = off assumed)
+
+
+  // initialize EMA
+  int first = analogRead(MQ_SENSOR_PIN);
+  sensor_ema = first;
+  delay(50);
+  Serial.println("System started. Waiting for sensor warm-up.");
+  BT.println("SYSTEM: ready");
+}
+
+
+void loop() {
+  unsigned long now = millis();
+
+
+  // Read sensor and smooth
+  int raw = analogRead(MQ_SENSOR_PIN);
+  sensor_ema = ALPHA * raw + (1.0 - ALPHA) * sensor_ema;
+  int smoothed = (int)(sensor_ema + 0.5);
+
+
+  // Alarm logic with hysteresis
+  if (!alarmActive && smoothed > GAS_THRESHOLD) {
+    alarmActive = true;
+    onAlarmStart();
+  } else if (alarmActive && smoothed < (GAS_THRESHOLD - GAS_HYSTERESIS)) {
+    // do not automatically clear alarm if you prefer manual reset; this automatically clears
+    alarmActive = false;
+    onAlarmStop();
+  }
+
+
+  // Buzzer blinking when alarm active (non-blocking)
+  if (alarmActive) {
+    unsigned long interval = buzzerOn ? BUZZ_ON_MS : BUZZ_OFF_MS;
+    if (now - lastBuzzerToggle >= interval) {
+      lastBuzzerToggle = now;
+      buzzerOn = !buzzerOn;
+      if (buzzerOn) tone(BUZZER_PIN, 2000); else noTone(BUZZER_PIN);
+    }
+    // periodic Bluetooth re-notify in case phone missed the first message
+    if (now - lastNotify >= BT_NOTIFY_INTERVAL) {
+      lastNotify = now;
+      BT.println("ALARM: GAS LEAK DETECTED");
+    }
+  } else {
+    if (buzzerOn) { buzzerOn = false; noTone(BUZZER_PIN); }
+  }
+
+
+  // Handle incoming BT commands
+  if (BT.available()) {
+    String cmd = BT.readStringUntil('\n');
+    cmd.trim();
+    cmd.toUpperCase();
+    if (cmd.length() > 0) {
+      Serial.print("BT cmd: ");
+      Serial.println(cmd);
+      processCommand(cmd);
+    }
+  }
+
+
+  // Periodic serial status
+  if (now - lastSerial >= SERIAL_INTERVAL_MS) {
+    lastSerial = now;
+    Serial.print("raw:");
+    Serial.print(raw);
+    Serial.print(" smoothed:");
+    Serial.print(smoothed);
+    Serial.print(" alarm:");
+    Serial.println(alarmActive ? "YES" : "NO");
+  }
+}
+
+
+// Called once when alarm starts
+void onAlarmStart() {
+  Serial.println("ALARM START");
+  BT.println("ALARM: GAS LEAK DETECTED");
+  myservo.write(SERVO_OPEN_POS);   // move servo to alarm position (if needed)
+  digitalWrite(LED_PIN, HIGH);
+  digitalWrite(RELAY_PIN, LOW);    // change if your relay logic is inverted
+  lastNotify = millis();
+}
+
+
+// Called once when alarm stops/clears
+void onAlarmStop() {
+  Serial.println("ALARM STOP");
+  BT.println("INFO: alarm cleared");
+  digitalWrite(LED_PIN, LOW);
+  digitalWrite(RELAY_PIN, HIGH); // deactivate relay
+  myservo.write(SERVO_CLOSED_POS); // optionally close or reset servo
+  noTone(BUZZER_PIN);
+}
+
+
+// Process commands received from phone via Bluetooth
+void processCommand(const String &cmd) {
+  if (cmd == "SHUTDOWN" || cmd == "CLOSE" || cmd == "C") {
+    // Move to closed valve position and ensure relay off (depends on wiring)
+    myservo.write(SERVO_CLOSED_POS);
+    digitalWrite(RELAY_PIN, HIGH);
+    alarmActive = false; // treat as acknowledged and shutdown
+    noTone(BUZZER_PIN);
+    BT.println("ACK: SHUTDOWN");
+    Serial.println("Executed SHUTDOWN");
+  } else if (cmd == "OPEN" || cmd == "O") {
+    myservo.write(SERVO_OPEN_POS);
+    digitalWrite(RELAY_PIN, LOW);
+    BT.println("ACK: OPEN");
+    Serial.println("Executed OPEN");
+  } else if (cmd == "RESET" || cmd == "R") {
+    alarmActive = false;
+    onAlarmStop();
+    BT.println("ACK: RESET");
+    Serial.println("Executed RESET");
+  } else if (cmd == "STATUS" || cmd == "S") {
+    int raw = analogRead(MQ_SENSOR_PIN);
+    int smoothed = (int)(sensor_ema + 0.5);
+    String st = "STATUS raw:" + String(raw) + " smoothed:" + String(smoothed) + " alarm:" + String(alarmActive ? "YES" : "NO");
+    BT.println(st);
+    Serial.println(st);
+  } else {
+    BT.print("ERR: unknown command '");
+    BT.print(cmd);
+    BT.println("'");
+  }
+}
